@@ -37,29 +37,41 @@ def _warmup_cosine_learning_rate(
     warmup_start_factor,
     minimum_learning_rate,
 ):
-    """Return the learning rate used by one one-indexed epoch."""
+    """Warmup -> cosine decay -> constant minimum learning rate."""
 
+    # warmup
     if warmup_epochs > 0 and epoch <= warmup_epochs:
         if warmup_epochs == 1:
             return float(learning_rate)
+
         progress = (epoch - 1) / (warmup_epochs - 1)
         start = learning_rate * warmup_start_factor
-        return float(start + progress * (learning_rate - start))
 
+        return float(
+            start + progress * (learning_rate - start)
+        )
+
+    # cosine 已经结束：之后固定 minimum LR
+    if epoch >= schedule_epochs:
+        return float(minimum_learning_rate)
+
+    # cosine decay
     if schedule_epochs == 1:
-        return float(learning_rate)
+        return float(minimum_learning_rate)
+
     if warmup_epochs == 0:
         progress = (epoch - 1) / (schedule_epochs - 1)
     else:
         progress = (epoch - warmup_epochs) / (
             schedule_epochs - warmup_epochs
         )
+
     cosine = 0.5 * (1.0 + np.cos(np.pi * progress))
+
     return float(
         minimum_learning_rate
         + (learning_rate - minimum_learning_rate) * cosine
     )
-
 
 def _mean_squared_error(prediction, target):
     """NC/ccbar weighted MSE of log sigma; model outputs remain raw sigma."""
@@ -89,49 +101,6 @@ def _mean_squared_error(prediction, target):
         + CCBAR_WEIGHT * ccbar_mse
     ) / weight_sum
 
-
-def _layer_gradient_statistics(model):
-    """Return pre-update gradient statistics grouped by network layer."""
-
-    accumulated = {}
-    for parameter_name, parameter in model.named_parameters():
-        if parameter.grad is None:
-            continue
-        gradient = parameter.grad.detach()
-        if not torch.isfinite(gradient).all():
-            raise RuntimeError(
-                f"Training produced a non-finite gradient in {parameter_name}"
-            )
-        layer_name = parameter_name.rpartition(".")[0] or parameter_name
-        layer = accumulated.setdefault(
-            layer_name, {"squared_l2": 0.0, "max_abs": 0.0, "numel": 0}
-        )
-        layer["squared_l2"] += float(gradient.double().square().sum().item())
-        layer["max_abs"] = max(
-            layer["max_abs"], float(gradient.abs().max().item())
-        )
-        layer["numel"] += gradient.numel()
-
-    statistics = {}
-    for layer_name, values in accumulated.items():
-        l2_norm = float(np.sqrt(values["squared_l2"]))
-        statistics[layer_name] = {
-            "l2_norm": l2_norm,
-            "rms": float(l2_norm / np.sqrt(values["numel"])),
-            "max_abs": values["max_abs"],
-        }
-    return statistics
-
-
-def _format_layer_gradients(layer_statistics):
-    ranked = sorted(
-        layer_statistics.items(), key=lambda item: item[1]["rms"], reverse=True
-    )
-    return " | ".join(
-        f"{name}: rms={values['rms']:.2e}, "
-        f"l2={values['l2_norm']:.2e}, max={values['max_abs']:.2e}"
-        for name, values in ranked
-    )
 
 
 def train_model(
@@ -179,8 +148,7 @@ def train_model(
     ):
         raise TypeError("schedule_epochs must be an integer")
     schedule_epochs = int(schedule_epochs)
-    if schedule_epochs < number_epochs:
-        raise ValueError("schedule_epochs must be at least number_epochs")
+    
     if isinstance(print_every, bool) or not isinstance(
         print_every, (int, np.integer)
     ) or print_every < 1:
@@ -237,19 +205,10 @@ def train_model(
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=float(learning_rate), weight_decay=float(weight_decay)
     )
-
-    layer_names = {
-        parameter_name.rpartition(".")[0] or parameter_name
-        for parameter_name, _ in model.named_parameters()
-    }
     history = {
         "train_loss": [],
         "validation_loss": [],
         "learning_rate": [],
-        "gradient_l2_norm": {name: [] for name in sorted(layer_names)},
-        "gradient_rms": {name: [] for name in sorted(layer_names)},
-        "gradient_max_abs": {name: [] for name in sorted(layer_names)},
-        "largest_gradient_layer": [],
     }
     if directional_enabled:
         history.update({
@@ -273,10 +232,7 @@ def train_model(
         model.train()
         train_sum, train_count = 0.0, 0
         directional_sum, total_sum = 0.0, 0.0
-        epoch_gradient_statistics = {
-            name: {"l2_norm": 0.0, "rms": 0.0, "max_abs": 0.0}
-            for name in sorted(layer_names)
-        }
+        
         for X_batch, Y_batch in train_loader:
             X_batch, Y_batch = X_batch.to(device), Y_batch.to(device)
             optimizer.zero_grad(set_to_none=True)
@@ -293,13 +249,7 @@ def train_model(
             if not torch.isfinite(loss):
                 raise RuntimeError("Training produced a non-finite loss")
             loss.backward()
-            batch_gradient_statistics = _layer_gradient_statistics(model)
-            for layer_name, values in batch_gradient_statistics.items():
-                for metric_name, metric_value in values.items():
-                    epoch_gradient_statistics[layer_name][metric_name] = max(
-                        epoch_gradient_statistics[layer_name][metric_name],
-                        metric_value,
-                    )
+        
             optimizer.step()
             train_sum += base_loss.item() * len(X_batch)
             train_count += len(X_batch)
@@ -330,15 +280,6 @@ def train_model(
                 validation_loss + float(directional_weight) * directional_validation_loss
             )
         history["learning_rate"].append(float(current_lr))
-        for layer_name, values in epoch_gradient_statistics.items():
-            history["gradient_l2_norm"][layer_name].append(values["l2_norm"])
-            history["gradient_rms"][layer_name].append(values["rms"])
-            history["gradient_max_abs"][layer_name].append(values["max_abs"])
-        largest_gradient_layer = max(
-            epoch_gradient_statistics,
-            key=lambda name: epoch_gradient_statistics[name]["rms"],
-        )
-        history["largest_gradient_layer"].append(largest_gradient_layer)
 
         recent_loss = history["train_loss"][-21:-1]
         loss_spike = (
@@ -348,20 +289,19 @@ def train_model(
 
         if epoch == 1 or epoch % int(print_every) == 0 or loss_spike:
             alert = " | LOSS SPIKE" if loss_spike else ""
+
             print(
-                f"Epoch {epoch:4d}/{number_epochs} | weighted log-sigma train MSE: "
-                f"{train_loss:.3e} | validation MSE: "
-                f"{validation_loss:.3e} | "
-                f"LR: {current_lr:.2e} | largest gradient RMS: "
-                f"{largest_gradient_layer}{alert}"
+                f"Epoch {epoch:4d}/{number_epochs} | "
+                f"weighted log-sigma train MSE: {train_loss:.3e} | "
+                f"validation MSE: {validation_loss:.3e} | "
+                f"LR: {current_lr:.2e}"
+                f"{alert}"
             )
-            print(
-                "  Pre-step layer gradients | "
-                f"{_format_layer_gradients(epoch_gradient_statistics)}"
-            )
+
             if directional_enabled:
                 print(
-                    f"  Directional response loss: train={history['directional_train_loss'][-1]:.3e}, "
+                    f"  Directional response loss: "
+                    f"train={history['directional_train_loss'][-1]:.3e}, "
                     f"validation={directional_validation_loss:.3e} | "
                     f"total train={history['total_train_loss'][-1]:.3e}, "
                     f"validation={history['total_validation_loss'][-1]:.3e}"
@@ -482,7 +422,7 @@ def train_emulator(
     training_config = {
         "batch_size": int(batch_size), "learning_rate": float(learning_rate),
         "weight_decay": float(weight_decay),
-        "learning_rate_schedule": "linear_warmup_cosine_warmdown",
+       "learning_rate_schedule": "linear_warmup_cosine_decay_then_constant_minimum",
         "warmup_epochs": int(warmup_epochs),
         "warmup_start_factor": float(warmup_start_factor),
         "minimum_learning_rate": float(minimum_learning_rate),
